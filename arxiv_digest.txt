@@ -418,12 +418,14 @@ function ensureDigestGuide_(spreadsheet) {
   const name = 'Start here';
   if (spreadsheet.getSheetByName(name)) return;
 
+  const versionUrl = 'https://github.com/jasonbehrstock/arxiv-digest';
+  const versionText = 'Current version available at ' + versionUrl;
   const sheet = spreadsheet.insertSheet(name, 0);
   const content = sheet.getRange('B2:B15');
   content.setValues([
     ['arXiv Digest'],
-    ['Get new papers from the arXiv subjects you follow by email.'],
-    [''],
+    ['A script for a streamlined arXiv email'],
+    [versionText],
     ['Make your own copy'],
     ['If someone shared this Sheet with you, choose File → Make a copy in the spreadsheet menu and save your copy in Google Drive. If you created this Sheet yourself, use it for the steps below.'],
     ['Open Settings'],
@@ -445,12 +447,18 @@ function ensureDigestGuide_(spreadsheet) {
   content.setFontFamily('Arial').setFontSize(11).setFontColor('#243b36')
     .setVerticalAlignment('middle').setWrap(true);
 
-  sheet.getRange('A2:C3').setBackground('#194b40');
+  sheet.getRange('A2:C4').setBackground('#194b40');
   sheet.getRange('B2:B3').setFontColor('#ffffff');
   sheet.getRange('B2').setFontWeight('bold').setFontSize(24);
   sheet.setRowHeight(2, 52);
   sheet.setRowHeight(3, 34);
-  sheet.setRowHeight(4, 12);
+  sheet.setRowHeight(4, 32);
+
+  const linkStyle = SpreadsheetApp.newTextStyle()
+    .setForegroundColor('#d8f2e9').setUnderline(true).build();
+  const versionLink = SpreadsheetApp.newRichTextValue()
+    .setText(versionText).setLinkUrl(versionUrl).setTextStyle(linkStyle).build();
+  sheet.getRange('B4').setRichTextValue(versionLink);
 
   for (const row of [5, 7, 9, 12]) {
     sheet.getRange('B' + row).setFontWeight('bold').setFontSize(13).setFontColor('#155b4e');
