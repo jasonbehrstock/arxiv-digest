@@ -1,0 +1,1139 @@
+/**
+ * arXiv Digest — shareable Google Sheets edition.
+ * Paste the COMPLETE generated Code.gs into Extensions > Apps Script
+ * in a new Google Sheet, save, then reload the Sheet.
+ * Open arXiv Digest > Settings. No deployment is required.
+ * @OnlyCurrentDoc
+ * Built by Jason Behrstock & ChatGPT
+ */
+const SCRIPT_VERSION = '2026-12-07-shareable-v5';
+const CONFIG_KEY = 'arxivDigestConfigV1';
+const STATE_KEY = 'arxivDigestLastSendV1';
+const HISTORY_PREFIX = 'arxivRun_';
+const HISTORY_LIMIT = 90;
+const EASTERN_TIME_ZONE = 'America/New_York';
+const DIGEST_HANDLERS = ['sendArxivDigest', 'sendArxivDigestMorning'];
+
+function onOpen(event) {
+  SpreadsheetApp.getUi().createMenu('arXiv Digest')
+    .addItem('Settings', 'showDigestSettings')
+    .addItem('Check now', 'checkArxivDigestNow')
+    .addItem('Run history', 'showDigestHistory')
+    .addSeparator()
+    .addItem('Pause daily checks', 'pauseDailyDigest')
+    .addToUi();
+  try {
+    const spreadsheet = event && event.source || SpreadsheetApp.getActiveSpreadsheet();
+    ensureDigestGuide_(spreadsheet);
+  } catch (error) {
+    console.warn('Could not create the arXiv Digest guide: ' + error);
+  }
+}
+
+// Retains a familiar initialization function for users of the personal edition.
+// Open it from the Sheet menu or run it while the bound Sheet is open.
+function installDailyDigest() {
+  showDigestSettings();
+}
+
+function showDigestSettings() {
+  SpreadsheetApp.getUi().showModalDialog(
+    HtmlService.createHtmlOutput(SETUP_HTML).setWidth(720).setHeight(550),
+    'arXiv Digest settings'
+  );
+}
+
+function defaultSettings_() {
+  return {recipient: '', keywords: [],
+    categories: [], matchAuthors: true};
+}
+
+function readConfig_(properties) {
+  const raw = properties.getProperty(CONFIG_KEY);
+  if (!raw) return null;
+  let config;
+  try { config = JSON.parse(raw); }
+  catch (error) { throw new Error('Saved settings are unreadable. Check ' + CONFIG_KEY + ' in User Properties.'); }
+  // A copied template must be configured for its new script project.
+  if (config.projectId !== ScriptApp.getScriptId()) return null;
+  return config;
+}
+
+// Public functions called by google.script.run must not end in an underscore.
+function getSetupData() {
+  const config = readConfig_(PropertiesService.getUserProperties());
+  const triggers = ScriptApp.getProjectTriggers();
+  const has = handler => !!(config && config.triggerIds && triggers.some(t =>
+    t.getEventType() === ScriptApp.EventType.CLOCK &&
+    t.getHandlerFunction() === handler &&
+    t.getUniqueId() === config.triggerIds[handler]));
+  return {
+    configured: !!config,
+    settings: config ? {
+      recipient: config.recipient, keywords: config.keywords,
+      categories: config.categories, matchAuthors: config.matchAuthors
+    } : defaultSettings_(),
+    catalog: CATEGORY_CATALOG,
+    categorySnapshot: CATEGORY_SNAPSHOT,
+    schedule: {enabled: !!(config && config.enabled),
+      overnight: has(DIGEST_HANDLERS[0]), morning: has(DIGEST_HANDLERS[1]),
+      timeZone: config ? config.timeZone : EASTERN_TIME_ZONE,
+      needsTimeZoneUpdate: !!(config && config.enabled && config.timeZone !== EASTERN_TIME_ZONE)}
+  };
+}
+
+function validateSettings_(input) {
+  if (!input || typeof input !== 'object') throw new Error('Settings are missing.');
+  const recipient = String(input.recipient || '').trim();
+  if (recipient.length > 254 || !/^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(recipient)) {
+    throw new Error('Enter one valid recipient email address.');
+  }
+  if (typeof input.keywordsText !== 'string' || input.keywordsText.length > 2000) {
+    throw new Error('Use at most 2,000 characters for keywords.');
+  }
+  const keywords = [];
+  const normalized = new Set();
+  for (const line of input.keywordsText.split(/[\n,;]+/)) {
+    const keyword = cleanText_(line);
+    if (!keyword) continue;
+    if (keyword.length > 100 || !normalizeMatchText_(keyword)) {
+      throw new Error('Each keyword must contain words and be at most 100 characters.');
+    }
+    const key = normalizeMatchText_(keyword);
+    if (!normalized.has(key)) { keywords.push(keyword); normalized.add(key); }
+  }
+  if (keywords.length > 50) throw new Error('Use at most 50 keyword phrases.');
+  if (!Array.isArray(input.categoryIds) || !input.categoryIds.length || input.categoryIds.length > CATEGORY_CATALOG.length) {
+    throw new Error('Choose at least one arXiv subject.');
+  }
+  const catalog = new Map(CATEGORY_CATALOG.map(c => [c.id, c]));
+  const categories = [...new Set(input.categoryIds.map(id => {
+    if (typeof id !== 'string' || !catalog.has(id)) throw new Error('Unknown arXiv category: ' + String(id).slice(0, 60));
+    return catalog.get(id).aliasFor || id;
+  }))].sort();
+  const feedUrl = 'https://rss.arxiv.org/rss/' + categories.join('+');
+  if (feedUrl.length > 2000) throw new Error('Too many categories for one feed URL. Select fewer subjects.');
+  if (typeof input.matchAuthors !== 'boolean') throw new Error('The author matching option must be true or false.');
+  const result = {recipient: recipient, keywords: keywords, categories: categories,
+    matchAuthors: input.matchAuthors};
+  if (utf8Size_(JSON.stringify(result)) > 7000) throw new Error('Settings are too long. Reduce the keyword list.');
+  return result;
+}
+
+function saveDigestSettings(input) {
+  const settings = validateSettings_(input);
+  const properties = PropertiesService.getUserProperties();
+  const lock = LockService.getUserLock();
+  if (!lock.tryLock(10000)) throw new Error('A digest check is running. Try saving again shortly.');
+  const created = [];
+  let committed = false;
+  try {
+    const old = readConfig_(properties);
+    const triggers = ScriptApp.getProjectTriggers();
+    const ours = triggers.filter(t => DIGEST_HANDLERS.includes(t.getHandlerFunction()) &&
+      t.getEventType() === ScriptApp.EventType.CLOCK);
+    const triggerIds = {};
+    for (let index = 0; index < DIGEST_HANDLERS.length; index++) {
+      const handler = DIGEST_HANDLERS[index];
+      // A pre-upgrade pair installed in another zone is replaced on save.
+      const keep = old && old.timeZone === EASTERN_TIME_ZONE && old.triggerIds &&
+        ours.find(t => t.getHandlerFunction() === handler && t.getUniqueId() === old.triggerIds[handler]);
+      if (keep) {
+        triggerIds[handler] = keep.getUniqueId();
+      } else {
+        let builder = ScriptApp.newTrigger(handler).timeBased().atHour(index === 0 ? 1 : 6);
+        if (index === 1) builder = builder.nearMinute(0);
+        const trigger = builder.everyDays(1).inTimezone(EASTERN_TIME_ZONE).create();
+        created.push(trigger);
+        triggerIds[handler] = trigger.getUniqueId();
+      }
+    }
+    const config = Object.assign({}, settings, {
+      projectId: ScriptApp.getScriptId(), enabled: true, triggerIds: triggerIds,
+      timeZone: EASTERN_TIME_ZONE, updatedAt: new Date().toISOString(), version: SCRIPT_VERSION
+    });
+    properties.setProperty(CONFIG_KEY, JSON.stringify(config));
+    committed = true;
+    // Old schedules are removed only after both replacements and settings exist.
+    // If deletion fails, their trigger IDs are rejected by runDigest_.
+    const warnings = [];
+    for (const trigger of ours) {
+      if (triggerIds[trigger.getHandlerFunction()] !== trigger.getUniqueId()) {
+        try { ScriptApp.deleteTrigger(trigger); }
+        catch (error) { warnings.push('An old schedule could not be removed; it will be ignored. Check the Triggers page.'); }
+      }
+    }
+    return {message: 'Saved. Daily checks run during 1–2 a.m. and around 6 a.m. Eastern (New York time). No email was sent by setup.' +
+      (warnings.length ? ' ' + warnings.join(' ') : ''), settings: settings, enabled: true};
+  } catch (error) {
+    if (!committed) {
+      for (const trigger of created) {
+        try { ScriptApp.deleteTrigger(trigger); }
+        catch (cleanupError) { console.error('Could not remove an incomplete setup trigger: ' + cleanupError); }
+      }
+    }
+    throw error;
+  } finally { lock.releaseLock(); }
+}
+
+function pauseDigestChecks() {
+  const properties = PropertiesService.getUserProperties();
+  const lock = LockService.getUserLock();
+  if (!lock.tryLock(10000)) throw new Error('A digest check is running. Try pausing again shortly.');
+  try {
+    const config = readConfig_(properties);
+    if (config) {
+      config.enabled = false;
+      properties.setProperty(CONFIG_KEY, JSON.stringify(config));
+    }
+    const errors = [];
+    for (const trigger of ScriptApp.getProjectTriggers()) {
+      if (DIGEST_HANDLERS.includes(trigger.getHandlerFunction()) && trigger.getEventType() === ScriptApp.EventType.CLOCK) {
+        try { ScriptApp.deleteTrigger(trigger); }
+        catch (error) { errors.push(String(error)); }
+      }
+    }
+    if (errors.length) throw new Error('Daily sending is paused, but a schedule could not be removed. Check Triggers. ' + errors[0]);
+    return 'Daily checks are paused. Your settings and history are saved. Reopen Settings and save to resume.';
+  } finally { lock.releaseLock(); }
+}
+
+function pauseDailyDigest() {
+  try { SpreadsheetApp.getUi().alert(pauseDigestChecks()); }
+  catch (error) { SpreadsheetApp.getUi().alert(String(error.message || error)); }
+}
+
+function sendArxivDigest(event) {
+  return runDigest_(false, event && event.triggerUid ? 'TRIGGER' : 'MANUAL', event);
+}
+
+function sendArxivDigestMorning(event) {
+  return runDigest_(false, event && event.triggerUid ? 'TRIGGER_6AM' : 'MANUAL_6AM', event);
+}
+
+// Deliberately resend the current edition if run by hand; does not clear state.
+function resendArxivDigest() { return runDigest_(true, 'MANUAL_RESEND'); }
+
+function checkArxivDigestNow() {
+  try {
+    const result = runDigest_(false, 'MANUAL');
+    SpreadsheetApp.getUi().alert(resultMessage_(result));
+  } catch (error) {
+    SpreadsheetApp.getUi().alert('Digest check failed: ' + String(error.message || error) + '\nOpen Run history for details.');
+  }
+}
+
+function subscriptionKey_(config) {
+  // Keywords and time zone affect order/timing, not which edition was sent.
+  return config.recipient.toLowerCase() + '|' + config.categories.slice().sort().join('+');
+}
+
+function readLastSend_(properties) {
+  const raw = properties.getProperty(STATE_KEY);
+  if (!raw) return null;
+  let state;
+  try { state = JSON.parse(raw); }
+  catch (error) { throw new Error('Saved delivery state is unreadable.'); }
+  if (!Number.isFinite(state.date) || !Number.isFinite(new Date(state.date).getTime()) || state.date < 0 || typeof state.subscriptionKey !== 'string') {
+    throw new Error('Saved delivery state has an invalid timestamp or subscription.');
+  }
+  return state;
+}
+
+function runDigest_(force, source, event) {
+  const properties = PropertiesService.getUserProperties();
+  const lock = LockService.getUserLock();
+  const started = new Date();
+  const key = HISTORY_PREFIX + started.getTime() + '_' + Utilities.getUuid();
+  const record = {
+    startedAt: started.toISOString(), finishedAt: null,
+    source: source, scriptVersion: SCRIPT_VERSION, status: 'STARTED',
+    recipient: null, categories: null, keywordCount: null, timeZone: null,
+    matchAuthors: null, httpStatus: null, feedDate: null, feedPubDateRaw: null,
+    previousLastArxivDate: null, rssItems: null, newPapers: null, revisions: null,
+    duplicatesRemoved: null, missingAbstracts: null,
+    priorityPapers: null, priorityNewPapers: null, priorityRevisions: null,
+    papersSent: 0, priorityPapersSent: 0, emailAcceptedAt: null,
+    warning: null, error: null
+  };
+  let acquired = false;
+  let mailAttempted = false;
+  let mailAccepted = false;
+  let failure = null;
+  try {
+    properties.setProperty(key, JSON.stringify(record));
+    acquired = lock.tryLock(1000);
+    if (!acquired) { record.status = 'SKIPPED_BUSY'; return record; }
+    const config = readConfig_(properties);
+    if (!config) { record.status = 'SKIPPED_NOT_CONFIGURED'; return record; }
+    const settings = validateSettings_({recipient: config.recipient, keywordsText: config.keywords.join('\n'),
+      categoryIds: config.categories, matchAuthors: config.matchAuthors});
+    Object.assign(record, {recipient: settings.recipient, categories: settings.categories,
+      keywordCount: settings.keywords.length, timeZone: config.timeZone, matchAuthors: settings.matchAuthors});
+    if (event && event.triggerUid) {
+      if (!config.enabled) { record.status = 'SKIPPED_PAUSED'; return record; }
+      const handler = source === 'TRIGGER_6AM' ? DIGEST_HANDLERS[1] : DIGEST_HANDLERS[0];
+      if (!config.triggerIds || String(event.triggerUid) !== config.triggerIds[handler]) {
+        record.status = 'SKIPPED_STALE_TRIGGER'; return record;
+      }
+    }
+    const response = UrlFetchApp.fetch('https://rss.arxiv.org/rss/' + settings.categories.join('+'), {muteHttpExceptions: true});
+    record.httpStatus = response.getResponseCode();
+    if (record.httpStatus !== 200) throw new Error('arXiv returned HTTP ' + record.httpStatus);
+    const root = XmlService.parse(response.getContentText()).getRootElement();
+    const channel = root.getName() === 'rss' && root.getChild('channel');
+    if (!channel) throw new Error('Unexpected arXiv feed format.');
+    record.feedPubDateRaw = channel.getChildText('pubDate');
+    const date = Date.parse(record.feedPubDateRaw);
+    if (!Number.isFinite(date)) throw new Error('Missing or invalid feed announcement date.');
+    // Display arXiv's announcement day in its own zone, even for overseas readers.
+    record.feedDate = Utilities.formatDate(new Date(date), EASTERN_TIME_ZONE, 'yyyy-MM-dd');
+    const last = readLastSend_(properties);
+    const subscriptionKey = subscriptionKey_(settings);
+    const lastSent = last && last.subscriptionKey === subscriptionKey ? last.date : 0;
+    record.previousLastArxivDate = lastSent || null;
+    const items = channel.getChildren('item');
+    record.rssItems = items.length;
+    if (items.length >= 2000) record.warning = 'The feed may be limited to 2,000 results; selecting fewer categories can avoid this limit.';
+    const digest = formatPapers_(items, settings);
+    for (const field of ['newPapers', 'revisions', 'duplicatesRemoved', 'missingAbstracts', 'priorityPapers', 'priorityNewPapers', 'priorityRevisions']) {
+      record[field] = digest[field];
+    }
+    if (!digest.total) { record.status = 'SKIPPED_EMPTY_FEED'; return record; }
+    if (!force && date <= lastSent) { record.status = 'SKIPPED_ALREADY_SENT'; return record; }
+    if (MailApp.getRemainingDailyQuota() < 1) throw new Error('No email recipient quota remains today.');
+    const topicLabel = settings.categories.length <= 6 ? settings.categories.join(' + ') : settings.categories.length + ' selected topics';
+    const body = (record.warning ? 'Note: ' + record.warning + '\n\n' : '') + digest.body;
+    if (utf8Size_(body) > 190000) {
+      throw new Error('This digest is too large for one email. Open Settings and choose fewer subjects.');
+    }
+    record.status = 'SENDING';
+    record.papersSent = null;
+    record.priorityPapersSent = null;
+    properties.setProperty(key, JSON.stringify(record));
+    mailAttempted = true;
+    MailApp.sendEmail({to: settings.recipient, subject: 'arXiv ' + topicLabel + ' — ' + record.feedDate, body: body});
+    mailAccepted = true;
+    record.emailAcceptedAt = new Date().toISOString();
+    record.papersSent = digest.total;
+    record.priorityPapersSent = digest.priorityPapers;
+    record.status = 'SENT';
+    // The edition guard and last-successful summary are one saved value.
+    properties.setProperty(STATE_KEY, JSON.stringify({
+      subscriptionKey: subscriptionKey, date: Math.max(date, lastSent),
+      sentAt: record.emailAcceptedAt, feedDate: record.feedDate,
+      recipient: settings.recipient, categories: settings.categories,
+      newPapers: digest.newPapers, revisions: digest.revisions,
+      papersSent: digest.total, priorityPapersSent: digest.priorityPapers,
+      priorityNewPapers: digest.priorityNewPapers, priorityRevisions: digest.priorityRevisions
+    }));
+    return record;
+  } catch (error) {
+    failure = error;
+    record.error = String(error && error.message ? error.message : error).slice(0, 700);
+    record.papersSent = mailAccepted ? record.papersSent : (mailAttempted ? null : 0);
+    record.priorityPapersSent = mailAccepted ? record.priorityPapersSent : (mailAttempted ? null : 0);
+    record.status = mailAccepted ? 'SENT_RECORD_UPDATE_FAILED' : (mailAttempted ? 'SEND_UNCONFIRMED' : 'FAILED');
+    console.error(record.status + ': ' + record.error);
+    throw error;
+  } finally {
+    record.finishedAt = new Date().toISOString();
+    try {
+      properties.setProperty(key, JSON.stringify(record));
+      if (acquired) {
+        const keys = properties.getKeys().filter(k => k.startsWith(HISTORY_PREFIX)).sort();
+        for (const oldKey of keys.slice(0, Math.max(0, keys.length - HISTORY_LIMIT))) properties.deleteProperty(oldKey);
+      }
+    } catch (historyError) {
+      console.error('Could not save history: ' + historyError);
+      if (!failure) throw historyError;
+    } finally {
+      console.log(JSON.stringify(record));
+      if (acquired) lock.releaseLock();
+    }
+  }
+}
+
+function utf8Size_(text) { return Utilities.newBlob(text).getBytes().length; }
+
+function resultMessage_(r) {
+  if (r.status === 'SENT') return 'Email submitted to ' + r.recipient + ': ' + r.papersSent + ' papers, including ' + r.priorityPapersSent + ' keyword matches.';
+  const descriptions = {
+    SKIPPED_NOT_CONFIGURED: 'Choose Settings to enter your email and subjects first.',
+    SKIPPED_ALREADY_SENT: 'The current edition has already been sent to this recipient for these subjects.',
+    SKIPPED_EMPTY_FEED: 'The current arXiv feed has no papers. No email was sent.',
+    SKIPPED_PAUSED: 'Daily checks are paused.',
+    SKIPPED_STALE_TRIGGER: 'This old schedule has been replaced. No email was sent.',
+    SKIPPED_BUSY: 'Another check is running. Try again shortly.'
+  };
+  return descriptions[r.status] || r.status;
+}
+
+function getDigestHistory() {
+  const properties = PropertiesService.getUserProperties();
+  const config = readConfig_(properties);
+  const values = properties.getProperties();
+  const records = Object.keys(values).filter(k => k.startsWith(HISTORY_PREFIX)).sort().reverse().map(k => {
+    try { return JSON.parse(values[k]); }
+    catch (error) { return {status: 'UNREADABLE_RECORD', error: 'Saved record could not be parsed: ' + k}; }
+  });
+  return {timeZone: config ? config.timeZone : EASTERN_TIME_ZONE, records: records, lastSend: readLastSend_(properties)};
+}
+
+function showLatestDigestDetails() {
+  const data = getDigestHistory();
+  console.log(JSON.stringify({latest: data.records[0] || null, lastSend: data.lastSend}, null, 2));
+}
+
+function showDigestHistory() {
+  const data = getDigestHistory();
+  const h = escapeHtml_;
+  const count = value => value == null ? '?' : String(value);
+  const rows = data.records.map(r => {
+    let started = r.startedAt || '?';
+    if (r.startedAt && Number.isFinite(Date.parse(r.startedAt))) {
+      started = Utilities.formatDate(new Date(r.startedAt), data.timeZone, 'yyyy-MM-dd HH:mm:ss');
+    }
+    return '<tr><td>' + h(started) + '<br><small>' + h(r.source || '') + '</small></td><td>' + h(r.status) +
+      '</td><td>' + h(r.feedDate || '?') + '</td><td>' + h(count(r.rssItems)) + '</td><td>' + h(count(r.newPapers)) +
+      '</td><td>' + h(count(r.revisions)) + '</td><td>' + h(count(r.priorityPapers)) + '</td><td>' + h(count(r.papersSent)) +
+      '</td></tr><tr class="details"><td colspan="8"><details><summary>Details</summary><pre>' + h(JSON.stringify(r, null, 2)) + '</pre></details></td></tr>';
+  }).join('');
+  const last = data.lastSend ? '<p>Last accepted send: ' + h(data.lastSend.sentAt) + ' · ' + h(data.lastSend.papersSent) + ' papers to ' + h(data.lastSend.recipient) + '.</p>' : '<p>No successful send recorded yet.</p>';
+  const html = '<!doctype html><html><head><base target="_top"><meta charset="utf-8"><style>' +
+    'body{font:14px system-ui;color:#203530;margin:22px}h1{font-size:21px}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px;border-bottom:1px solid #dce3e0;font-size:12px}th{background:#eef4f1}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px}small,p{color:#567067}.details td{padding:1px 8px 8px}summary{cursor:pointer;color:#42685c}</style></head><body>' +
+    '<h1>arXiv Digest run history</h1><p>Latest ' + HISTORY_LIMIT + ' runs. Times in ' + h(data.timeZone) + '. Matches are found papers; sent is the total included in an accepted send. “?” means unknown. Accepted does not confirm inbox delivery.</p>' + last +
+    (rows ? '<table><thead><tr><th>Run / source</th><th>Outcome</th><th>Feed date</th><th>RSS</th><th>New</th><th>Revisions</th><th>Matches</th><th>Sent</th></tr></thead><tbody>' + rows + '</tbody></table>' : '<p>No checks recorded. Use arXiv Digest → Check now, or wait for a scheduled check.</p>') + '</body></html>';
+  SpreadsheetApp.getUi().showModalDialog(HtmlService.createHtmlOutput(html).setWidth(1050).setHeight(650), 'arXiv Digest history');
+}
+
+function escapeHtml_(value) {
+  return String(value == null ? '' : value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function cleanText_(value) { return String(value || '').replace(/\s+/g, ' ').trim(); }
+
+// The template owner creates this guide on first open. A Sheet copy inherits it.
+function ensureDigestGuide_(spreadsheet) {
+  const name = 'Start here';
+  if (spreadsheet.getSheetByName(name)) return;
+
+  const sheet = spreadsheet.insertSheet(name, 0);
+  const content = sheet.getRange('B2:B15');
+  content.setValues([
+    ['arXiv Digest'],
+    ['Get new papers from the arXiv subjects you follow by email.'],
+    [''],
+    ['Make your own copy'],
+    ['If someone shared this Sheet with you, choose File → Make a copy in the spreadsheet menu and save your copy in Google Drive. If you created this Sheet yourself, use it for the steps below.'],
+    ['Open Settings'],
+    ['Choose arXiv Digest → Settings. If the menu is missing, close and reopen your Sheet from Drive. Review Google’s permission request with the account that will run the digest. Reopen Settings if needed.'],
+    ['Choose your digest'],
+    ['Enter the recipient email, expand a discipline and check the subjects for which you\'d like to receive the daily email. Add optional keywords, phrases, or author names (one per line) for your daily email to list first any papers which contain those in their title, abstract, or author list. Click Save & enable daily checks.'],
+    [''],
+    ['After setup'],
+    ['Emails should be sent between around 1-6 a.m. New York time. '],
+    ['From the arXiv Digest menu, use Check now for an immediate check, Run history to see results, or Pause daily checks to stop the schedule.'],
+    ['You can close this sheet. Reopen it at any time to adjust the settings.']
+  ]);
+
+  sheet.setHiddenGridlines(true);
+  sheet.setTabColor('#21695c');
+  sheet.setColumnWidth(1, 24);
+  sheet.setColumnWidth(2, 560);
+  sheet.setColumnWidth(3, 24);
+  content.setFontFamily('Arial').setFontSize(11).setFontColor('#243b36')
+    .setVerticalAlignment('middle').setWrap(true);
+
+  sheet.getRange('A2:C3').setBackground('#194b40');
+  sheet.getRange('B2:B3').setFontColor('#ffffff');
+  sheet.getRange('B2').setFontWeight('bold').setFontSize(24);
+  sheet.setRowHeight(2, 52);
+  sheet.setRowHeight(3, 34);
+  sheet.setRowHeight(4, 12);
+
+  for (const row of [5, 7, 9, 12]) {
+    sheet.getRange('B' + row).setFontWeight('bold').setFontSize(13).setFontColor('#155b4e');
+    sheet.setRowHeight(row, 32);
+  }
+  sheet.setRowHeight(6, 66);
+  sheet.setRowHeight(8, 76);
+  sheet.setRowHeight(10, 96);
+  sheet.setRowHeight(11, 14);
+  sheet.getRange('A12:C15').setBackground('#eaf3ef');
+  sheet.setRowHeight(13, 44);
+  sheet.setRowHeight(14, 56);
+  sheet.setRowHeight(15, 40);
+}
+
+// Build the email, with matching papers first and no papers removed.
+function formatPapers_(items, settings) {
+  const dc = XmlService.getNamespace('http://purl.org/dc/elements/1.1/');
+  const arxiv = XmlService.getNamespace('http://arxiv.org/schemas/atom');
+  const matchers = buildKeywordMatchers_(settings.keywords);
+  const seen = new Set();
+  const priority = [];
+  const entries = [];
+  const revisions = [];
+  let newCount = 0;
+  let revisionCount = 0;
+  let priorityNewCount = 0;
+  let priorityRevisionCount = 0;
+  let duplicatesRemoved = 0;
+  let missingAbstracts = 0;
+
+  for (const item of items) {
+    const title = plainText_(item.getChildText('title'));
+    const authors = plainText_(item.getChildText('creator', dc));
+    const rawLink = cleanText_(item.getChildText('link'));
+    const match = rawLink.match(
+      /^https?:\/\/arxiv\.org\/abs\/((?:\d{4}\.\d{4,5}|[a-z.-]+\/\d{7}))(?:v\d+)?$/i
+    );
+    if (!title || !authors || !match) {
+      throw new Error('Invalid RSS entry. Title: "' + title + '"; link: "' + rawLink + '".');
+    }
+    const id = match[1];
+    if (seen.has(id)) {
+      duplicatesRemoved++;
+      continue;
+    }
+    seen.add(id);
+
+    const abstract = abstractText_(item.getChildText('description'));
+    if (!abstract) missingAbstracts++;
+    const fields = [title, abstract];
+    if (settings.matchAuthors) fields.push(authors);
+    const matched = findKeywords_(fields, matchers);
+
+    const type = cleanText_(item.getChildText('announce_type', arxiv));
+    const isRevision = type === 'replace' || type === 'replace-cross';
+    if (isRevision) revisionCount++;
+    else newCount++;
+
+    let entry = title + '\n' + authors + '\nhttps://arxiv.org/abs/' + id;
+    if (matched.length) {
+      if (isRevision) {
+        entry = '[Revision] ' + entry;
+        priorityRevisionCount++;
+      } else {
+        priorityNewCount++;
+      }
+      entry += '\nMatched keywords: ' + matched.join('; ');
+      priority.push(entry);
+    } else if (isRevision) {
+      revisions.push(entry);
+    } else {
+      entries.push(entry);
+    }
+  }
+
+  const sections = [];
+  if (priority.length) {
+    sections.push('********** Keyword matches (' + priority.length + ') **********', ...priority);
+  }
+  if (entries.length) {
+    if (priority.length) sections.push('********** Other new papers / cross-listings **********');
+    sections.push(...entries);
+  }
+  if (revisions.length) {
+    sections.push('********** Revisions **********', ...revisions);
+  }
+  return {
+    body: sections.join('\n\n'),
+    newPapers: newCount,
+    revisions: revisionCount,
+    total: newCount + revisionCount,
+    duplicatesRemoved: duplicatesRemoved,
+    missingAbstracts: missingAbstracts,
+    priorityPapers: priority.length,
+    priorityNewPapers: priorityNewCount,
+    priorityRevisions: priorityRevisionCount
+  };
+}
+
+// arXiv places its abstract after "Abstract:" in the RSS description.
+function abstractText_(description) {
+  const text = plainText_(description);
+  const marker = /\bAbstract\s*:\s*/i.exec(text);
+  if (marker) return text.slice(marker.index + marker[0].length).trim();
+  // Also accept a description containing just an abstract.
+  // Do not treat an arXiv metadata header alone as an abstract.
+  return text.replace(
+    /^arXiv:\s*\S+(?:\s+Announce\s+Type:\s*\S+)?\s*/i, ''
+  ).trim();
+}
+
+function buildKeywordMatchers_(keywords) {
+  const irregularPlurals = new Map([
+    ['analysis', 'analyses'],
+    ['axis', 'axes'],
+    ['basis', 'bases'],
+    ['index', 'indices'],
+    ['matrix', 'matrices'],
+    ['polyhedron', 'polyhedra'],
+    ['torus', 'tori'],
+    ['vertex', 'vertices']
+  ]);
+
+  const seen = new Set();
+  const result = [];
+
+  for (const value of keywords) {
+    const label = cleanText_(value);
+    const phrase = normalizeMatchText_(label);
+    if (!phrase || seen.has(phrase)) continue;
+    seen.add(phrase);
+
+    const variants = [phrase];
+    const lastSpace = phrase.lastIndexOf(' ');
+    const word = phrase.slice(lastSpace + 1);
+
+    if (/^[a-z]+$/.test(word)) {
+      let plural = irregularPlurals.get(word);
+
+      if (!plural) {
+        if (/[^aeiou]y$/.test(word)) {
+          plural = word.slice(0, -1) + 'ies';
+        } else if (/(s|x|z|ch|sh)$/.test(word)) {
+          plural = word + 'es';
+        } else {
+          plural = word + 's';
+        }
+      }
+
+      variants.push(phrase.slice(0, lastSpace + 1) + plural);
+    }
+
+    result.push({label: label, variants: variants});
+  }
+
+  return result;
+}
+
+function findKeywords_(fields, matchers) {
+  // Match each field separately: do not join the end of a title to an abstract.
+  const texts = fields.map(text => ' ' + normalizeMatchText_(text) + ' ');
+  return matchers.filter(matcher => matcher.variants.some(phrase =>
+    texts.some(text => text.includes(' ' + phrase + ' '))
+  )).map(matcher => matcher.label);
+}
+
+function normalizeMatchText_(value) {
+  // Whole words/phrases; punctuation and hyphens act as word separators.
+  // Thus Artin does not match Martin, and mapping-class groups is recognized.
+  return String(value || '').normalize('NFKC').toLowerCase()
+    .replace(/[\u00ad\u200b\ufeff]/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+function plainText_(value) {
+  const named = {
+    amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
+    ndash: '-', mdash: '-', hyphen: '-', thinsp: ' ', ensp: ' ', emsp: ' ',
+    lsquo: "'", rsquo: "'", ldquo: '"', rdquo: '"'
+  };
+  let text = String(value || '');
+  // XmlService decodes XML entities; handle remaining HTML entities as well.
+  for (let pass = 0; pass < 2; pass++) {
+    text = text.replace(/&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]+);/gi, (whole, entity) => {
+      const key = entity.toLowerCase();
+      if (key[0] !== '#') {
+        return Object.prototype.hasOwnProperty.call(named, key) ? named[key] : whole;
+      }
+      const number = key[1] === 'x' ? parseInt(key.slice(2), 16) : parseInt(key.slice(1), 10);
+      return number > 0 && number <= 0x10ffff && !(number >= 0xd800 && number <= 0xdfff)
+        ? String.fromCodePoint(number) : whole;
+    });
+  }
+  // Strip known HTML tags, not mathematical expressions between < and >.
+  text = text.replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
+    .replace(/<\/?(?:a|p|br|div|span|b|i|em|strong|small|sub|sup|code|pre|ul|ol|li|blockquote|h[1-6])\b[^>]*>/gi, ' ');
+  return cleanText_(text);
+}
+
+
+// Official arXiv category names; snapshot 2026-12-07.
+const CATEGORY_SNAPSHOT = "2026-12-07";
+const CATEGORY_CATALOG = [
+  {"id":"cs.AI","name":"Artificial Intelligence","group":"Computer Science","archive":null},
+  {"id":"cs.AR","name":"Hardware Architecture","group":"Computer Science","archive":null},
+  {"id":"cs.CC","name":"Computational Complexity","group":"Computer Science","archive":null},
+  {"id":"cs.CE","name":"Computational Engineering, Finance, and Science","group":"Computer Science","archive":null},
+  {"id":"cs.CG","name":"Computational Geometry","group":"Computer Science","archive":null},
+  {"id":"cs.CL","name":"Computation and Language","group":"Computer Science","archive":null},
+  {"id":"cs.CR","name":"Cryptography and Security","group":"Computer Science","archive":null},
+  {"id":"cs.CV","name":"Computer Vision and Pattern Recognition","group":"Computer Science","archive":null},
+  {"id":"cs.CY","name":"Computers and Society","group":"Computer Science","archive":null},
+  {"id":"cs.DB","name":"Databases","group":"Computer Science","archive":null},
+  {"id":"cs.DC","name":"Distributed, Parallel, and Cluster Computing","group":"Computer Science","archive":null},
+  {"id":"cs.DL","name":"Digital Libraries","group":"Computer Science","archive":null},
+  {"id":"cs.DM","name":"Discrete Mathematics","group":"Computer Science","archive":null},
+  {"id":"cs.DS","name":"Data Structures and Algorithms","group":"Computer Science","archive":null},
+  {"id":"cs.ET","name":"Emerging Technologies","group":"Computer Science","archive":null},
+  {"id":"cs.FL","name":"Formal Languages and Automata Theory","group":"Computer Science","archive":null},
+  {"id":"cs.GL","name":"General Literature","group":"Computer Science","archive":null},
+  {"id":"cs.GR","name":"Graphics","group":"Computer Science","archive":null},
+  {"id":"cs.GT","name":"Computer Science and Game Theory","group":"Computer Science","archive":null},
+  {"id":"cs.HC","name":"Human-Computer Interaction","group":"Computer Science","archive":null},
+  {"id":"cs.IR","name":"Information Retrieval","group":"Computer Science","archive":null},
+  {"id":"cs.IT","name":"Information Theory","group":"Computer Science","archive":null},
+  {"id":"cs.LG","name":"Machine Learning","group":"Computer Science","archive":null},
+  {"id":"cs.LO","name":"Logic in Computer Science","group":"Computer Science","archive":null},
+  {"id":"cs.MA","name":"Multiagent Systems","group":"Computer Science","archive":null},
+  {"id":"cs.MM","name":"Multimedia","group":"Computer Science","archive":null},
+  {"id":"cs.MS","name":"Mathematical Software","group":"Computer Science","archive":null},
+  {"id":"cs.NA","name":"Numerical Analysis","group":"Computer Science","archive":null,"aliasFor":"math.NA"},
+  {"id":"cs.NE","name":"Neural and Evolutionary Computing","group":"Computer Science","archive":null},
+  {"id":"cs.NI","name":"Networking and Internet Architecture","group":"Computer Science","archive":null},
+  {"id":"cs.OH","name":"Other Computer Science","group":"Computer Science","archive":null},
+  {"id":"cs.OS","name":"Operating Systems","group":"Computer Science","archive":null},
+  {"id":"cs.PF","name":"Performance","group":"Computer Science","archive":null},
+  {"id":"cs.PL","name":"Programming Languages","group":"Computer Science","archive":null},
+  {"id":"cs.RO","name":"Robotics","group":"Computer Science","archive":null},
+  {"id":"cs.SC","name":"Symbolic Computation","group":"Computer Science","archive":null},
+  {"id":"cs.SD","name":"Sound","group":"Computer Science","archive":null},
+  {"id":"cs.SE","name":"Software Engineering","group":"Computer Science","archive":null},
+  {"id":"cs.SI","name":"Social and Information Networks","group":"Computer Science","archive":null},
+  {"id":"cs.SY","name":"Systems and Control","group":"Computer Science","archive":null,"aliasFor":"eess.SY"},
+  {"id":"econ.EM","name":"Econometrics","group":"Economics","archive":null},
+  {"id":"econ.GN","name":"General Economics","group":"Economics","archive":null},
+  {"id":"econ.TH","name":"Theoretical Economics","group":"Economics","archive":null},
+  {"id":"eess.AS","name":"Audio and Speech Processing","group":"Electrical Engineering and Systems Science","archive":null},
+  {"id":"eess.IV","name":"Image and Video Processing","group":"Electrical Engineering and Systems Science","archive":null},
+  {"id":"eess.SP","name":"Signal Processing","group":"Electrical Engineering and Systems Science","archive":null},
+  {"id":"eess.SY","name":"Systems and Control","group":"Electrical Engineering and Systems Science","archive":null},
+  {"id":"math.AC","name":"Commutative Algebra","group":"Mathematics","archive":null},
+  {"id":"math.AG","name":"Algebraic Geometry","group":"Mathematics","archive":null},
+  {"id":"math.AP","name":"Analysis of PDEs","group":"Mathematics","archive":null},
+  {"id":"math.AT","name":"Algebraic Topology","group":"Mathematics","archive":null},
+  {"id":"math.CA","name":"Classical Analysis and ODEs","group":"Mathematics","archive":null},
+  {"id":"math.CO","name":"Combinatorics","group":"Mathematics","archive":null},
+  {"id":"math.CT","name":"Category Theory","group":"Mathematics","archive":null},
+  {"id":"math.CV","name":"Complex Variables","group":"Mathematics","archive":null},
+  {"id":"math.DG","name":"Differential Geometry","group":"Mathematics","archive":null},
+  {"id":"math.DS","name":"Dynamical Systems","group":"Mathematics","archive":null},
+  {"id":"math.FA","name":"Functional Analysis","group":"Mathematics","archive":null},
+  {"id":"math.GM","name":"General Mathematics","group":"Mathematics","archive":null},
+  {"id":"math.GN","name":"General Topology","group":"Mathematics","archive":null},
+  {"id":"math.GR","name":"Group Theory","group":"Mathematics","archive":null},
+  {"id":"math.GT","name":"Geometric Topology","group":"Mathematics","archive":null},
+  {"id":"math.HO","name":"History and Overview","group":"Mathematics","archive":null},
+  {"id":"math.IT","name":"Information Theory","group":"Mathematics","archive":null,"aliasFor":"cs.IT"},
+  {"id":"math.KT","name":"K-Theory and Homology","group":"Mathematics","archive":null},
+  {"id":"math.LO","name":"Logic","group":"Mathematics","archive":null},
+  {"id":"math.MG","name":"Metric Geometry","group":"Mathematics","archive":null},
+  {"id":"math.MP","name":"Mathematical Physics","group":"Mathematics","archive":null,"aliasFor":"math-ph"},
+  {"id":"math.NA","name":"Numerical Analysis","group":"Mathematics","archive":null},
+  {"id":"math.NT","name":"Number Theory","group":"Mathematics","archive":null},
+  {"id":"math.OA","name":"Operator Algebras","group":"Mathematics","archive":null},
+  {"id":"math.OC","name":"Optimization and Control","group":"Mathematics","archive":null},
+  {"id":"math.PR","name":"Probability","group":"Mathematics","archive":null},
+  {"id":"math.QA","name":"Quantum Algebra","group":"Mathematics","archive":null},
+  {"id":"math.RA","name":"Rings and Algebras","group":"Mathematics","archive":null},
+  {"id":"math.RT","name":"Representation Theory","group":"Mathematics","archive":null},
+  {"id":"math.SG","name":"Symplectic Geometry","group":"Mathematics","archive":null},
+  {"id":"math.SP","name":"Spectral Theory","group":"Mathematics","archive":null},
+  {"id":"math.ST","name":"Statistics Theory","group":"Mathematics","archive":null},
+  {"id":"astro-ph.CO","name":"Cosmology and Nongalactic Astrophysics","group":"Physics","archive":"Astrophysics"},
+  {"id":"astro-ph.EP","name":"Earth and Planetary Astrophysics","group":"Physics","archive":"Astrophysics"},
+  {"id":"astro-ph.GA","name":"Astrophysics of Galaxies","group":"Physics","archive":"Astrophysics"},
+  {"id":"astro-ph.HE","name":"High Energy Astrophysical Phenomena","group":"Physics","archive":"Astrophysics"},
+  {"id":"astro-ph.IM","name":"Instrumentation and Methods for Astrophysics","group":"Physics","archive":"Astrophysics"},
+  {"id":"astro-ph.SR","name":"Solar and Stellar Astrophysics","group":"Physics","archive":"Astrophysics"},
+  {"id":"cond-mat.dis-nn","name":"Disordered Systems and Neural Networks","group":"Physics","archive":"Condensed Matter"},
+  {"id":"cond-mat.mes-hall","name":"Mesoscale and Nanoscale Physics","group":"Physics","archive":"Condensed Matter"},
+  {"id":"cond-mat.mtrl-sci","name":"Materials Science","group":"Physics","archive":"Condensed Matter"},
+  {"id":"cond-mat.other","name":"Other Condensed Matter","group":"Physics","archive":"Condensed Matter"},
+  {"id":"cond-mat.quant-gas","name":"Quantum Gases","group":"Physics","archive":"Condensed Matter"},
+  {"id":"cond-mat.soft","name":"Soft Condensed Matter","group":"Physics","archive":"Condensed Matter"},
+  {"id":"cond-mat.stat-mech","name":"Statistical Mechanics","group":"Physics","archive":"Condensed Matter"},
+  {"id":"cond-mat.str-el","name":"Strongly Correlated Electrons","group":"Physics","archive":"Condensed Matter"},
+  {"id":"cond-mat.supr-con","name":"Superconductivity","group":"Physics","archive":"Condensed Matter"},
+  {"id":"gr-qc","name":"General Relativity and Quantum Cosmology","group":"Physics","archive":"General Relativity and Quantum Cosmology"},
+  {"id":"hep-ex","name":"High Energy Physics - Experiment","group":"Physics","archive":"High Energy Physics - Experiment"},
+  {"id":"hep-lat","name":"High Energy Physics - Lattice","group":"Physics","archive":"High Energy Physics - Lattice"},
+  {"id":"hep-ph","name":"High Energy Physics - Phenomenology","group":"Physics","archive":"High Energy Physics - Phenomenology"},
+  {"id":"hep-th","name":"High Energy Physics - Theory","group":"Physics","archive":"High Energy Physics - Theory"},
+  {"id":"math-ph","name":"Mathematical Physics","group":"Physics","archive":"Mathematical Physics"},
+  {"id":"nlin.AO","name":"Adaptation and Self-Organizing Systems","group":"Physics","archive":"Nonlinear Sciences"},
+  {"id":"nlin.CD","name":"Chaotic Dynamics","group":"Physics","archive":"Nonlinear Sciences"},
+  {"id":"nlin.CG","name":"Cellular Automata and Lattice Gases","group":"Physics","archive":"Nonlinear Sciences"},
+  {"id":"nlin.PS","name":"Pattern Formation and Solitons","group":"Physics","archive":"Nonlinear Sciences"},
+  {"id":"nlin.SI","name":"Exactly Solvable and Integrable Systems","group":"Physics","archive":"Nonlinear Sciences"},
+  {"id":"nucl-ex","name":"Nuclear Experiment","group":"Physics","archive":"Nuclear Experiment"},
+  {"id":"nucl-th","name":"Nuclear Theory","group":"Physics","archive":"Nuclear Theory"},
+  {"id":"physics.acc-ph","name":"Accelerator Physics","group":"Physics","archive":"Physics"},
+  {"id":"physics.ao-ph","name":"Atmospheric and Oceanic Physics","group":"Physics","archive":"Physics"},
+  {"id":"physics.app-ph","name":"Applied Physics","group":"Physics","archive":"Physics"},
+  {"id":"physics.atm-clus","name":"Atomic and Molecular Clusters","group":"Physics","archive":"Physics"},
+  {"id":"physics.atom-ph","name":"Atomic Physics","group":"Physics","archive":"Physics"},
+  {"id":"physics.bio-ph","name":"Biological Physics","group":"Physics","archive":"Physics"},
+  {"id":"physics.chem-ph","name":"Chemical Physics","group":"Physics","archive":"Physics"},
+  {"id":"physics.class-ph","name":"Classical Physics","group":"Physics","archive":"Physics"},
+  {"id":"physics.comp-ph","name":"Computational Physics","group":"Physics","archive":"Physics"},
+  {"id":"physics.data-an","name":"Data Analysis, Statistics and Probability","group":"Physics","archive":"Physics"},
+  {"id":"physics.ed-ph","name":"Physics Education","group":"Physics","archive":"Physics"},
+  {"id":"physics.flu-dyn","name":"Fluid Dynamics","group":"Physics","archive":"Physics"},
+  {"id":"physics.gen-ph","name":"General Physics","group":"Physics","archive":"Physics"},
+  {"id":"physics.geo-ph","name":"Geophysics","group":"Physics","archive":"Physics"},
+  {"id":"physics.hist-ph","name":"History and Philosophy of Physics","group":"Physics","archive":"Physics"},
+  {"id":"physics.ins-det","name":"Instrumentation and Detectors","group":"Physics","archive":"Physics"},
+  {"id":"physics.med-ph","name":"Medical Physics","group":"Physics","archive":"Physics"},
+  {"id":"physics.optics","name":"Optics","group":"Physics","archive":"Physics"},
+  {"id":"physics.plasm-ph","name":"Plasma Physics","group":"Physics","archive":"Physics"},
+  {"id":"physics.pop-ph","name":"Popular Physics","group":"Physics","archive":"Physics"},
+  {"id":"physics.soc-ph","name":"Physics and Society","group":"Physics","archive":"Physics"},
+  {"id":"physics.space-ph","name":"Space Physics","group":"Physics","archive":"Physics"},
+  {"id":"quant-ph","name":"Quantum Physics","group":"Physics","archive":"Quantum Physics"},
+  {"id":"q-bio.BM","name":"Biomolecules","group":"Quantitative Biology","archive":null},
+  {"id":"q-bio.CB","name":"Cell Behavior","group":"Quantitative Biology","archive":null},
+  {"id":"q-bio.GN","name":"Genomics","group":"Quantitative Biology","archive":null},
+  {"id":"q-bio.MN","name":"Molecular Networks","group":"Quantitative Biology","archive":null},
+  {"id":"q-bio.NC","name":"Neurons and Cognition","group":"Quantitative Biology","archive":null},
+  {"id":"q-bio.OT","name":"Other Quantitative Biology","group":"Quantitative Biology","archive":null},
+  {"id":"q-bio.PE","name":"Populations and Evolution","group":"Quantitative Biology","archive":null},
+  {"id":"q-bio.QM","name":"Quantitative Methods","group":"Quantitative Biology","archive":null},
+  {"id":"q-bio.SC","name":"Subcellular Processes","group":"Quantitative Biology","archive":null},
+  {"id":"q-bio.TO","name":"Tissues and Organs","group":"Quantitative Biology","archive":null},
+  {"id":"q-fin.CP","name":"Computational Finance","group":"Quantitative Finance","archive":null},
+  {"id":"q-fin.EC","name":"Economics","group":"Quantitative Finance","archive":null,"aliasFor":"econ.GN"},
+  {"id":"q-fin.GN","name":"General Finance","group":"Quantitative Finance","archive":null},
+  {"id":"q-fin.MF","name":"Mathematical Finance","group":"Quantitative Finance","archive":null},
+  {"id":"q-fin.PM","name":"Portfolio Management","group":"Quantitative Finance","archive":null},
+  {"id":"q-fin.PR","name":"Pricing of Securities","group":"Quantitative Finance","archive":null},
+  {"id":"q-fin.RM","name":"Risk Management","group":"Quantitative Finance","archive":null},
+  {"id":"q-fin.ST","name":"Statistical Finance","group":"Quantitative Finance","archive":null},
+  {"id":"q-fin.TR","name":"Trading and Market Microstructure","group":"Quantitative Finance","archive":null},
+  {"id":"stat.AP","name":"Applications","group":"Statistics","archive":null},
+  {"id":"stat.CO","name":"Computation","group":"Statistics","archive":null},
+  {"id":"stat.ME","name":"Methodology","group":"Statistics","archive":null},
+  {"id":"stat.ML","name":"Machine Learning","group":"Statistics","archive":null},
+  {"id":"stat.OT","name":"Other Statistics","group":"Statistics","archive":null},
+  {"id":"stat.TH","name":"Statistics Theory","group":"Statistics","archive":null,"aliasFor":"math.ST"},
+];
+
+// The settings interface is embedded so only one Apps Script file is needed.
+const SETUP_HTML = [
+  "<!DOCTYPE html>",
+  "<html lang=\"en\">",
+  "<head>",
+  "  <base target=\"_top\">",
+  "  <meta charset=\"utf-8\">",
+  "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+  "  <title>arXiv digest settings</title>",
+  "  <style>",
+  "    :root { color-scheme: light; --ink: #203133; --muted: #5c6e70; --line: #dce5e3; --accent: #176957; --focus: #16776a; --soft: #f4f8f6; }",
+  "    * { box-sizing: border-box; }",
+  "    body { margin: 0; color: var(--ink); background: #fff; font: 14px/1.3 Arial, Helvetica, sans-serif; }",
+  "    button, input, textarea { font: inherit; }",
+  "    button { cursor: pointer; }",
+  "    button:disabled { cursor: default; opacity: .58; }",
+  "    button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible { outline: 3px solid #96cfc0; outline-offset: 2px; }",
+  "    .app { height: 100vh; display: flex; flex-direction: column; }",
+  "    .heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 18px; border-bottom: 1px solid var(--line); background: linear-gradient(130deg, #f3f8f5, #fff); }",
+  "    h1 { font-size: 21px; line-height: 1.2; font-weight: 600; margin: 0; letter-spacing: -.35px; }",
+  "    .badge { font-size: 11px; font-weight: 600; border: 1px solid #c9ddd5; border-radius: 999px; padding: 3px 7px; text-align: center; color: #3b655b; background: #fff; }",
+  "    form { display: flex; flex-direction: column; flex: 1; min-height: 0; }",
+  "    .content { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 18px; }",
+  "    fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }",
+  "    .field { margin-bottom: 9px; }",
+  "    label.field-label, .section-label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 3px; }",
+  "    .keywords-label { margin-bottom: 3px; }",
+  "    .keywords-label .field-label { display: inline; }",
+  "    .optional { color: var(--muted); font-weight: 400; font-size: 12px; }",
+  "    input[type=email], textarea { display: block; width: 100%; border: 1px solid #becdca; border-radius: 6px; padding: 5px 8px; color: var(--ink); background: #fff; }",
+  "    input::placeholder, textarea::placeholder { color: #82908e; }",
+  "    textarea { min-height: 55px; resize: vertical; }",
+  "    .help { font-size: 12px; color: var(--muted); margin: 3px 0 0; }",
+  "    .checkline { display: flex; align-items: flex-start; gap: 6px; font-size: 12px; color: var(--muted); margin-top: 4px; }",
+  "    input[type=checkbox] { accent-color: var(--accent); width: 15px; height: 15px; flex: 0 0 15px; margin: 2px 0 0; cursor: pointer; }",
+  "    .subjects-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; column-gap: 10px; margin-bottom: 2px; }",
+  "    .subjects-head .section-label { margin: 0; }",
+  "    .selection-count { color: var(--accent); font-size: 12px; font-weight: 600; }",
+  "    .subject-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }",
+  "    .text-button { background: transparent; border: 0; padding: 3px 0; color: var(--accent); font-size: 12px; white-space: nowrap; }",
+  "    .chosen { margin: 0 0 4px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }",
+  "    .categories { border: 1px solid var(--line); border-radius: 7px; max-height: 180px; overflow-y: auto; background: #fff; }",
+  "    details + details { border-top: 1px solid var(--line); }",
+  "    summary { padding: 5px 9px; cursor: pointer; font-size: 12px; font-weight: 600; background: var(--soft); }",
+  "    .group-count { color: var(--muted); font-weight: 400; margin-left: 7px; }",
+  "    .category-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 12px; padding: 3px 9px 5px; }",
+  "    .category { display: flex; align-items: flex-start; gap: 6px; padding: 3px 0; min-width: 0; cursor: pointer; }",
+  "    .category-copy { min-width: 0; }",
+  "    .category-name { display: block; font-size: 12px; }",
+  "    .category-code { display: block; font-size: 11px; color: var(--muted); }",
+  "    .footer { padding: 7px 18px; border-top: 1px solid var(--line); background: #fff; }",
+  "    .status { font-size: 12px; margin: 0; color: var(--muted); overflow-wrap: anywhere; }",
+  "    .status:not(:empty) { margin-bottom: 5px; }",
+  "    .status.error { color: #a12d27; }",
+  "    .buttons { display: flex; justify-content: flex-end; align-items: center; gap: 8px; }",
+  "    .button { padding: 6px 12px; border-radius: 6px; border: 1px solid #bdceca; background: #fff; color: var(--ink); font-weight: 600; font-size: 13px; }",
+  "    .primary { background: var(--accent); border-color: var(--accent); color: white; }",
+  "    .loading { padding: 36px 12px; color: var(--muted); text-align: center; }",
+  "    [hidden] { display: none !important; }",
+  "    @media (max-width: 520px) {",
+  "      .heading, .content, .footer { padding-inline: 12px; }",
+  "      .category-grid { grid-template-columns: minmax(0, 1fr); }",
+  "      h1 { font-size: 19px; }",
+  "      .buttons { flex-wrap: wrap; }",
+  "    }",
+  "  </style>",
+  "</head>",
+  "<body>",
+  "  <div class=\"app\">",
+  "    <header class=\"heading\">",
+  "      <h1>Your arXiv digest</h1>",
+  "      <span id=\"schedule-badge\" class=\"badge\">Settings</span>",
+  "    </header>",
+  "",
+  "    <form id=\"settings-form\">",
+  "      <main class=\"content\">",
+  "        <p id=\"loading\" class=\"loading\" role=\"status\">Loading your settings…</p>",
+  "        <fieldset id=\"settings-fields\" disabled hidden>",
+  "          <div class=\"field\">",
+  "            <label for=\"recipient\" class=\"field-label\">Recipient email</label>",
+  "            <input id=\"recipient\" name=\"recipient\" type=\"email\" autocomplete=\"email\" placeholder=\"you@example.com\" maxlength=\"254\" required>",
+  "          </div>",
+  "",
+  "          <div class=\"field\">",
+  "            <div class=\"keywords-label\">",
+  "              <label for=\"keywords\" class=\"field-label\">Priority keywords <span class=\"optional\">— optional</span></label>",
+  "              <span id=\"keywords-help\" class=\"optional\">(on each line you may include a keyword or phrase which you'd like the email to highlight whenever it appears in a subject/title/author line for the day.)</span>",
+  "            </div>",
+  "            <textarea id=\"keywords\" name=\"keywordsText\" rows=\"3\" maxlength=\"2000\" spellcheck=\"false\" aria-describedby=\"keywords-help\"></textarea>",
+  "            <label class=\"checkline\" for=\"match-authors\">",
+  "              <input id=\"match-authors\" name=\"matchAuthors\" type=\"checkbox\" checked>",
+  "              <span>Also look for keywords in author names</span>",
+  "            </label>",
+  "          </div>",
+  "",
+  "          <section aria-labelledby=\"subjects-label\">",
+  "            <div class=\"subjects-head\">",
+  "              <h2 id=\"subjects-label\" class=\"section-label\">arXiv subjects</h2>",
+  "              <div class=\"subject-tools\">",
+  "                <span id=\"selection-count\" class=\"selection-count\" aria-live=\"polite\"></span>",
+  "                <button id=\"clear-selections\" class=\"text-button\" type=\"button\">Clear selections</button>",
+  "              </div>",
+  "            </div>",
+  "            <p id=\"chosen-codes\" class=\"chosen\"></p>",
+  "            <div id=\"category-list\" class=\"categories\" role=\"group\" aria-label=\"Choose arXiv subjects\" tabindex=\"-1\"></div>",
+  "            <p id=\"catalog-note\" class=\"help\"></p>",
+  "          </section>",
+  "        </fieldset>",
+  "      </main>",
+  "      <footer class=\"footer\">",
+  "        <p id=\"status\" class=\"status\" role=\"status\" aria-live=\"polite\"></p>",
+  "        <div class=\"buttons\">",
+  "          <button id=\"retry\" class=\"button\" type=\"button\" hidden>Try loading again</button>",
+  "          <button id=\"close\" class=\"button\" type=\"button\">Close</button>",
+  "          <button id=\"save\" class=\"button primary\" type=\"submit\" disabled>Save &amp; enable daily checks</button>",
+  "        </div>",
+  "      </footer>",
+  "    </form>",
+  "  </div>",
+  "",
+  "  <script>",
+  "    'use strict';",
+  "",
+  "    const el = id => document.getElementById(id);",
+  "    let selected = new Set();",
+  "    let ready = false;",
+  "    let saving = false;",
+  "    const checkboxIndex = new Map();",
+  "    const groupSummaries = [];",
+  "",
+  "    function setStatus(message, kind) {",
+  "      el('status').textContent = String(message || '');",
+  "      el('status').className = 'status' + (kind ? ' ' + kind : '');",
+  "    }",
+  "",
+  "    function errorMessage(error) {",
+  "      return error && error.message ? error.message : String(error || 'An unexpected error occurred.');",
+  "    }",
+  "",
+  "    function canonicalId(category) {",
+  "      return String(category.aliasFor || category.id);",
+  "    }",
+  "",
+  "    function updateSelectionSummary() {",
+  "      const count = selected.size;",
+  "      el('selection-count').textContent = count + (count === 1 ? ' selected subject' : ' selected subjects');",
+  "      el('chosen-codes').textContent = count ? Array.from(selected).sort().join(' · ') : 'Choose at least one subject.';",
+  "      el('clear-selections').disabled = saving || count === 0;",
+  "      checkboxIndex.forEach((checkboxes, code) => {",
+  "        checkboxes.forEach(checkbox => { checkbox.checked = selected.has(code); });",
+  "      });",
+  "      groupSummaries.forEach(group => {",
+  "        const chosen = Array.from(group.codes).filter(code => selected.has(code)).length;",
+  "        group.count.textContent = chosen ? chosen + ' selected' : '';",
+  "      });",
+  "    }",
+  "",
+  "    function renderCategories(catalog) {",
+  "      const holder = el('category-list');",
+  "      holder.replaceChildren();",
+  "      checkboxIndex.clear();",
+  "      groupSummaries.length = 0;",
+  "",
+  "      const groups = new Map();",
+  "      catalog.forEach(category => {",
+  "        const groupName = String(category.group || 'Other subjects');",
+  "        if (!groups.has(groupName)) groups.set(groupName, []);",
+  "        groups.get(groupName).push(category);",
+  "      });",
+  "      const names = Array.from(groups.keys()).sort((a, b) => {",
+  "        const aMath = /^mathematics$/i.test(a);",
+  "        const bMath = /^mathematics$/i.test(b);",
+  "        return aMath === bMath ? a.localeCompare(b) : (aMath ? -1 : 1);",
+  "      });",
+  "      names.forEach(name => {",
+  "        const groupItems = groups.get(name);",
+  "        const details = document.createElement('details');",
+  "        details.open = groupItems.some(category => selected.has(canonicalId(category)));",
+  "        const summary = document.createElement('summary');",
+  "        const title = document.createElement('span');",
+  "        title.textContent = name;",
+  "        const count = document.createElement('span');",
+  "        count.className = 'group-count';",
+  "        summary.append(title, count);",
+  "        details.append(summary);",
+  "        groupSummaries.push({count: count, codes: new Set(groupItems.map(canonicalId))});",
+  "",
+  "        const grid = document.createElement('div');",
+  "        grid.className = 'category-grid';",
+  "        groupItems.forEach(category => {",
+  "          const code = canonicalId(category);",
+  "          const label = document.createElement('label');",
+  "          label.className = 'category';",
+  "          const checkbox = document.createElement('input');",
+  "          checkbox.type = 'checkbox';",
+  "          checkbox.value = code;",
+  "          checkbox.checked = selected.has(code);",
+  "          checkbox.addEventListener('change', () => {",
+  "            if (checkbox.checked) selected.add(code);",
+  "            else selected.delete(code);",
+  "            updateSelectionSummary();",
+  "          });",
+  "          if (!checkboxIndex.has(code)) checkboxIndex.set(code, []);",
+  "          checkboxIndex.get(code).push(checkbox);",
+  "          const copy = document.createElement('span');",
+  "          copy.className = 'category-copy';",
+  "          const title = document.createElement('span');",
+  "          title.className = 'category-name';",
+  "          title.textContent = String(category.name || category.id);",
+  "          const subtitle = document.createElement('span');",
+  "          subtitle.className = 'category-code';",
+  "          subtitle.textContent = String(category.id) + (code !== category.id ? ' · same subject as ' + code : '');",
+  "          copy.append(title, subtitle);",
+  "          label.append(checkbox, copy);",
+  "          grid.append(label);",
+  "        });",
+  "        details.append(grid);",
+  "        holder.append(details);",
+  "      });",
+  "      updateSelectionSummary();",
+  "    }",
+  "",
+  "    function loaded(model) {",
+  "      try {",
+  "        if (!model || !Array.isArray(model.catalog) || !model.catalog.length) {",
+  "          throw new Error('The subject list could not be loaded. Please try again.');",
+  "        }",
+  "        const settings = model.settings || {};",
+  "        const catalog = model.catalog;",
+  "        const aliases = new Map(catalog.map(category => [String(category.id), canonicalId(category)]));",
+  "        const categories = Array.isArray(settings.categories) ? settings.categories : [];",
+  "        selected = new Set(categories.map(code => aliases.get(String(code)) || String(code)));",
+  "        el('recipient').value = settings.recipient || '';",
+  "        el('keywords').value = Array.isArray(settings.keywords) ? settings.keywords.join('\\n') : '';",
+  "        el('match-authors').checked = settings.matchAuthors !== false;",
+  "        el('catalog-note').textContent = 'Subject list: ' + String(model.categorySnapshot || '') + '. Alternate codes for the same subject share one selection.';",
+  "        const schedule = model.schedule || {};",
+  "        el('schedule-badge').textContent = schedule.enabled",
+  "          ? (schedule.overnight && schedule.morning ? 'Checks enabled' : 'Schedule incomplete — save to repair')",
+  "          : (model.configured ? 'Checks paused' : 'First setup');",
+  "        if (schedule.needsTimeZoneUpdate) el('schedule-badge').textContent = 'Save to use New York time';",
+  "        ready = true;",
+  "        renderCategories(catalog);",
+  "        el('loading').hidden = true;",
+  "        el('settings-fields').hidden = false;",
+  "        el('settings-fields').disabled = false;",
+  "        el('save').disabled = false;",
+  "        el('retry').hidden = true;",
+  "        setStatus(schedule.needsTimeZoneUpdate",
+  "          ? 'Your checks still run in ' + schedule.timeZone + ' until you save.'",
+  "          : '');",
+  "      } catch (error) {",
+  "        loadFailed(error);",
+  "      }",
+  "    }",
+  "",
+  "    function loadFailed(error) {",
+  "      ready = false;",
+  "      el('loading').hidden = false;",
+  "      el('loading').textContent = 'Settings are not available yet.';",
+  "      el('settings-fields').disabled = true;",
+  "      el('save').disabled = true;",
+  "      el('retry').hidden = false;",
+  "      el('retry').disabled = false;",
+  "      setStatus(errorMessage(error), 'error');",
+  "    }",
+  "",
+  "    function loadSettings() {",
+  "      el('retry').disabled = true;",
+  "      el('loading').textContent = 'Loading your settings…';",
+  "      setStatus('Loading…');",
+  "      if (typeof google === 'undefined' || !google.script || !google.script.run) {",
+  "        loadFailed(new Error('Open Settings from the arXiv Digest menu in your Google Sheet.'));",
+  "        return;",
+  "      }",
+  "      google.script.run.withSuccessHandler(loaded).withFailureHandler(loadFailed).getSetupData();",
+  "    }",
+  "",
+  "    function setSaving(value) {",
+  "      saving = value;",
+  "      el('settings-fields').disabled = value;",
+  "      el('save').disabled = value || !ready;",
+  "      el('close').disabled = value;",
+  "      el('save').textContent = value ? 'Saving…' : 'Save & enable daily checks';",
+  "      updateSelectionSummary();",
+  "    }",
+  "",
+  "    el('settings-form').addEventListener('submit', event => {",
+  "      event.preventDefault();",
+  "      if (!ready || saving) return;",
+  "      if (!el('settings-form').reportValidity()) return;",
+  "      if (!selected.size) {",
+  "        setStatus('Choose at least one arXiv subject before saving.', 'error');",
+  "        el('category-list').focus();",
+  "        return;",
+  "      }",
+  "      const payload = {",
+  "        recipient: el('recipient').value.trim(),",
+  "        keywordsText: el('keywords').value,",
+  "        categoryIds: Array.from(selected).sort(),",
+  "        matchAuthors: el('match-authors').checked",
+  "      };",
+  "      setSaving(true);",
+  "      setStatus('Saving your settings and enabling the two daily checks…');",
+  "      google.script.run.withSuccessHandler(() => google.script.host.close()).withFailureHandler(error => {",
+  "        setSaving(false);",
+  "        setStatus(errorMessage(error) + ' Your entries are still here; you can correct them and try again.', 'error');",
+  "      }).saveDigestSettings(payload);",
+  "    });",
+  "",
+  "    el('clear-selections').addEventListener('click', () => {",
+  "      selected.clear();",
+  "      updateSelectionSummary();",
+  "    });",
+  "    el('retry').addEventListener('click', loadSettings);",
+  "    el('close').addEventListener('click', () => {",
+  "      if (saving) return;",
+  "      if (typeof google !== 'undefined' && google.script && google.script.host) google.script.host.close();",
+  "    });",
+  "    loadSettings();",
+  "  </script>",
+  "</body>",
+  "</html>",
+].join("\n");
