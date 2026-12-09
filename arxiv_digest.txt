@@ -441,7 +441,7 @@ function ensureDigestGuide_(spreadsheet) {
     ['A script for a streamlined arXiv email'],
     [versionText],
     ['Make your own copy'],
-    ['If someone shared this Sheet with you, choose File → Make a copy in the spreadsheet menu and save your copy in Google Drive. If you created this Sheet yourself, use it for the steps below.'],
+    ['If someone shared this Sheet with you, choose File → Make a copy in the spreadsheet menu and save your copy in Google Drive. If you created this copy, follow the steps below.'],
     ['Open Settings'],
     ['Choose arXiv Digest → Settings. If the menu is missing, close and reopen your Sheet from Drive. Review Google’s permission request with the account that will run the digest. Reopen Settings if needed.'],
     ['Choose your digest'],
