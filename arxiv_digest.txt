@@ -6,11 +6,13 @@
  * @OnlyCurrentDoc
  * Built by Jason Behrstock & ChatGPT
  */
-const SCRIPT_VERSION = '2026-12-07-shareable-v5';
+const SCRIPT_VERSION = '2026-12-08-shareable-v6';
 const CONFIG_KEY = 'arxivDigestConfigV1';
 const STATE_KEY = 'arxivDigestLastSendV1';
 const HISTORY_PREFIX = 'arxivRun_';
 const HISTORY_LIMIT = 90;
+const EMAIL_BODY_LIMIT_BYTES = 190000;
+const EMAIL_ATTACHMENT_LIMIT_BYTES = 25000000;
 const EASTERN_TIME_ZONE = 'America/New_York';
 const DIGEST_HANDLERS = ['sendArxivDigest', 'sendArxivDigestMorning'];
 
@@ -253,7 +255,7 @@ function runDigest_(force, source, event) {
     previousLastArxivDate: null, rssItems: null, newPapers: null, revisions: null,
     duplicatesRemoved: null, missingAbstracts: null,
     priorityPapers: null, priorityNewPapers: null, priorityRevisions: null,
-    papersSent: 0, priorityPapersSent: 0, emailAcceptedAt: null,
+    papersSent: 0, priorityPapersSent: 0, emailAcceptedAt: null, attachmentBytes: null,
     warning: null, error: null
   };
   let acquired = false;
@@ -303,16 +305,28 @@ function runDigest_(force, source, event) {
     if (!force && date <= lastSent) { record.status = 'SKIPPED_ALREADY_SENT'; return record; }
     if (MailApp.getRemainingDailyQuota() < 1) throw new Error('No email recipient quota remains today.');
     const topicLabel = settings.categories.length <= 6 ? settings.categories.join(' + ') : settings.categories.length + ' selected topics';
-    const body = (record.warning ? 'Note: ' + record.warning + '\n\n' : '') + digest.body;
-    if (utf8Size_(body) > 190000) {
-      throw new Error('This digest is too large for one email. Open Settings and choose fewer subjects.');
+    const note = record.warning ? 'Note: ' + record.warning + '\n\n' : '';
+    const body = note + digest.body;
+    const bodyBytes = utf8Size_(body);
+    const message = {to: settings.recipient, subject: 'arXiv ' + topicLabel + ' — ' + record.feedDate, body: body};
+    if (bodyBytes > EMAIL_BODY_LIMIT_BYTES) {
+      if (bodyBytes > EMAIL_ATTACHMENT_LIMIT_BYTES) {
+        throw new Error('The digest exceeds the email attachment limit. Open Settings and choose fewer subjects.');
+      }
+      const matchLabel = digest.priorityPapers === 1 ? 'keyword match' : 'keyword matches';
+      const summary = note + 'This edition contains ' + digest.total + ' papers, including ' +
+        digest.priorityPapers + ' ' + matchLabel + '. The complete digest is attached as a text file.';
+      const preview = digest.priorityBody ? summary + '\n\n' + digest.priorityBody : summary;
+      message.body = utf8Size_(preview) <= EMAIL_BODY_LIMIT_BYTES ? preview : summary;
+      message.attachments = [Utilities.newBlob(body, 'text/plain', 'arxiv-digest-' + record.feedDate + '.txt')];
+      record.attachmentBytes = bodyBytes;
     }
     record.status = 'SENDING';
     record.papersSent = null;
     record.priorityPapersSent = null;
     properties.setProperty(key, JSON.stringify(record));
     mailAttempted = true;
-    MailApp.sendEmail({to: settings.recipient, subject: 'arXiv ' + topicLabel + ' — ' + record.feedDate, body: body});
+    MailApp.sendEmail(message);
     mailAccepted = true;
     record.emailAcceptedAt = new Date().toISOString();
     record.papersSent = digest.total;
@@ -535,10 +549,11 @@ function formatPapers_(items, settings) {
     }
   }
 
+  const priorityBody = priority.length
+    ? ['********** Keyword matches (' + priority.length + ') **********', ...priority].join('\n\n')
+    : '';
   const sections = [];
-  if (priority.length) {
-    sections.push('********** Keyword matches (' + priority.length + ') **********', ...priority);
-  }
+  if (priorityBody) sections.push(priorityBody);
   if (entries.length) {
     if (priority.length) sections.push('********** Other new papers / cross-listings **********');
     sections.push(...entries);
@@ -548,6 +563,7 @@ function formatPapers_(items, settings) {
   }
   return {
     body: sections.join('\n\n'),
+    priorityBody: priorityBody,
     newPapers: newCount,
     revisions: revisionCount,
     total: newCount + revisionCount,
